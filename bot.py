@@ -45,20 +45,29 @@ async def track_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         print(f"🗑️ Channel remove: {chat_title} ({chat_id})")
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    await update.message.reply_text(
-        "👋 *Bot Ready!*\n\n"
-        "🔧 Bot ko channel mein Admin banao → auto track!\n\n"
-        "📌 *Commands:*\n"
-        "/listchannels — sabhi channels dekho\n"
-        "/target `3` — 3 links collect karke post karo\n"
-        "/deleteall — last post ke saare links delete karo\n"
-        "/delete `link` — kisi bhi post ko saare channels se delete karo\n"
-        "/pin `2` — last post ka 2nd link pin karo\n"
-        "/cancel — session cancel karo",
-        parse_mode="Markdown"
-    )
+    user = update.effective_user
+    if user.id == OWNER_ID:
+        await update.message.reply_text(
+            "👋 *Bot Ready!*\n\n"
+            "🔧 Bot ko channel mein Admin banao → auto track!\n\n"
+            "📌 *Commands:*\n"
+            "/listchannels — sabhi channels dekho\n"
+            "/target `3` — 3 links collect karke post karo\n"
+            "/deleteall — last post ke saare links delete karo\n"
+            "/delete `link` — kisi bhi post ko saare channels se delete karo\n"
+            "/pin `2` — last post ka 2nd link pin karo\n"
+            "/cancel — session cancel karo",
+            parse_mode="Markdown"
+        )
+    else:
+        owner = await ctx.bot.get_chat(OWNER_ID)
+        owner_username = f"@{owner.username}" if owner.username else "Admin"
+        await update.message.reply_text(
+            "🔒 *Premium Required!*\n\n"
+            "Is bot ka use karne ke liye *Premium* lena hoga.\n\n"
+            f"📩 Contact karo: {owner_username}",
+            parse_mode="Markdown"
+        )
 
 async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
