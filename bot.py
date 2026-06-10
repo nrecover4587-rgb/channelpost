@@ -178,7 +178,7 @@ async def post_to_channels(update: Update, links: list):
         msg_ids = []
         try:
             for link in links:
-                msg = await update.get_bot().send_message(chat_id=ch_id, text=link)
+                msg = await update.get_bot().send_message(chat_id=ch_id, text=link, parse_mode=None)
                 msg_ids.append(msg.message_id)
                 await asyncio.sleep(0.4)
             posts_col.insert_one({
@@ -251,78 +251,4 @@ async def delete_specific(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             failed.append(f"{ch_title} — {str(e)[:50]}")
         await asyncio.sleep(0.3)
-    msg = f"🗑️ *Deleted!* {success}/{len(channels)} channels se message delete ho gaya!\n"
-    if failed:
-        msg += "\n❌ *Failed:*\n" + "\n".join(failed)
-    await update.message.reply_text(msg, parse_mode="Markdown")
-
-async def pin_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    if not ctx.args or not ctx.args[0].isdigit():
-        await update.message.reply_text("❌ Usage: `/pin 2`", parse_mode="Markdown")
-        return
-    pin_index = int(ctx.args[0]) - 1
-    posts = list(posts_col.find())
-    if not posts:
-        await update.message.reply_text("❌ Koi post record nahi mila. Pehle /target se post karo.")
-        return
-    total_links = len(posts[0]["message_ids"])
-    if pin_index < 0 or pin_index >= total_links:
-        await update.message.reply_text(
-            f"❌ Invalid! Last post mein *{total_links}* links hain. 1 se {total_links} ke beech do.",
-            parse_mode="Markdown"
-        )
-        return
-    success = 0
-    failed = []
-    for post in posts:
-        ch_id = post["channel_id"]
-        ch_title = post.get("title", str(ch_id))
-        try:
-            msg_id = post["message_ids"][pin_index]
-            await update.get_bot().pin_chat_message(
-                chat_id=ch_id,
-                message_id=msg_id,
-                disable_notification=True
-            )
-            success += 1
-        except Exception as e:
-            failed.append(f"{ch_title} — {str(e)[:50]}")
-        await asyncio.sleep(0.3)
-    msg = f"📌 *Pinned!* {success}/{len(posts)} channels mein link {pin_index + 1} pin ho gaya!\n"
-    if failed:
-        msg += "\n❌ *Failed:*\n" + "\n".join(failed)
-    await update.message.reply_text(msg, parse_mode="Markdown")
-
-async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    sessions_col.delete_one({"user_id": update.effective_user.id})
-    await update.message.reply_text("❌ Session cancel ho gaya.")
-    return ConversationHandler.END
-
-def main():
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    conv_handler = ConversationHandler(
-        entry_points=[CommandHandler("target", target)],
-        states={
-            WAITING_LINKS: [MessageHandler(filters.TEXT & ~filters.COMMAND, collect_link)],
-        },
-        fallbacks=[CommandHandler("cancel", cancel)],
-        per_user=True,
-        per_chat=True,
-    )
-    app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("listchannels", list_channels))
-    app.add_handler(CommandHandler("fixchannels", fix_channels))
-    app.add_handler(CommandHandler("deleteall", delete_all))
-    app.add_handler(CommandHandler("delete", delete_specific))
-    app.add_handler(CommandHandler("pin", pin_link))
-    app.add_handler(conv_handler)
-    print("✅ Bot chalu ho gaya!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
-
-if __name__ == "__main__":
-    main()
+    ms
