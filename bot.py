@@ -1,309 +1,436 @@
 import os
 import asyncio
 import re
+import logging
 from telegram import Update, Chat
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler,
     ContextTypes, filters, ConversationHandler, ChatMemberHandler
 )
+from telegram.error import NetworkError, TimedOut, RetryAfter, TelegramError
 from pymongo import MongoClient
+from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
 from dotenv import load_dotenv
 
 load_dotenv()
 
+# ─── Logging Setup ───────────────────────────────────────────────
+logging.basicConfig(
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# ─── Env Variables ───────────────────────────────────────────────
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 MONGO_URI = os.getenv("MONGO_URI")
 OWNER_ID = int(os.getenv("OWNER_ID"))
 
-client = MongoClient(MONGO_URI)
-db = client["tgbot"]
+# ─── MongoDB Connection (auto-reconnect) ─────────────────────────
+def get_db():
+    try:
+        mongo_client = MongoClient(
+            MONGO_URI,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=10000,
+            retryWrites=True
+        )
+        mongo_client.admin.command("ping")
+        db = mongo_client["tgbot"]
+        logger.info("✅ MongoDB connected!")
+        return mongo_client, db
+    except Exception as e:
+        logger.error(f"❌ MongoDB connection failed: {e}")
+        raise
+
+mongo_client, db = get_db()
 channels_col = db["channels"]
 sessions_col = db["sessions"]
 posts_col = db["posts"]
 
 WAITING_LINKS = 1
 
+# ─── Helper ──────────────────────────────────────────────────────
 def is_owner(update: Update) -> bool:
     return update.effective_user.id == OWNER_ID
 
-async def track_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    result = update.my_chat_member
-    if not result:
-        return
-    chat = result.chat
-    new_status = result.new_chat_member.status
-    if chat.type != Chat.CHANNEL:
-        return
-    chat_id = chat.id
-    chat_title = chat.title or str(chat_id)
-    chat_username = chat.username or None
-    if new_status == "administrator":
-        if not channels_col.find_one({"channel_id": chat_id}):
-            channels_col.insert_one({
-                "channel_id": chat_id,
-                "title": chat_title,
-                "username": chat_username
-            })
-            print(f"✅ Channel add: {chat_title} ({chat_id})")
-    elif new_status in ("left", "kicked", "member", "restricted"):
-        channels_col.delete_one({"channel_id": chat_id})
-        print(f"🗑️ Channel remove: {chat_title} ({chat_id})")
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if user.id == OWNER_ID:
-        await update.message.reply_text(
-            "👋 *Bot Ready!*\n\n"
-            "🔧 Bot ko channel mein Admin banao → auto track!\n\n"
-            "📌 *Commands:*\n"
-            "/listchannels — sabhi channels dekho\n"
-            "/target `3` — 3 links collect karke post karo\n"
-            "/deleteall — last post ke saare links delete karo\n"
-            "/delete `link` — kisi bhi post ko saare channels se delete karo\n"
-            "/pin `2` — last post ka 2nd link pin karo\n"
-            "/fixchannels — channels ka username fix karo\n"
-            "/cancel — session cancel karo",
-            parse_mode="Markdown"
-        )
-    else:
-        owner = await context.bot.get_chat(OWNER_ID)
-        owner_username = f"@{owner.username}" if owner.username else "Admin"
-        await update.message.reply_text(
-            "🔒 *Premium Required!*\n\n"
-            "Is bot ka use karne ke liye *Premium* lena hoga.\n\n"
-            f"📩 Contact karo: {owner_username}",
-            parse_mode="Markdown"
-        )
-
-async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    channels = list(channels_col.find())
-    if not channels:
-        await update.message.reply_text("📭 Kisi channel mein admin nahi hoon abhi.")
-        return
-    lines = []
-    for doc in channels:
-        ch_id = doc["channel_id"]
-        title = doc.get("title", "Unknown")
-        username = doc.get("username", None)
-        if username:
-            display = f"@{username}"
-        else:
-            display = "Private (no username)"
-        lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Username: {display}")
-    await update.message.reply_text(
-        f"📋 *Channels ({len(channels)}):*\n\n" + "\n\n".join(lines),
-        parse_mode="Markdown"
-    )
-
-async def fix_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    channels = list(channels_col.find())
-    if not channels:
-        await update.message.reply_text("❌ Koi channel nahi hai.")
-        return
-    updated = 0
-    for doc in channels:
-        ch_id = doc["channel_id"]
+def safe_db_call(fn, *args, **kwargs):
+    """MongoDB call with auto-reconnect on failure."""
+    global mongo_client, db, channels_col, sessions_col, posts_col
+    try:
+        return fn(*args, **kwargs)
+    except (ConnectionFailure, ServerSelectionTimeoutError) as e:
+        logger.warning(f"⚠️ MongoDB disconnected, reconnecting... ({e})")
         try:
-            chat = await context.bot.get_chat(ch_id)
-            username = chat.username or None
-            channels_col.update_one(
-                {"channel_id": ch_id},
-                {"$set": {"username": username, "title": chat.title}}
+            mongo_client, db = get_db()
+            channels_col = db["channels"]
+            sessions_col = db["sessions"]
+            posts_col = db["posts"]
+            return fn(*args, **kwargs)
+        except Exception as e2:
+            logger.error(f"❌ MongoDB reconnect failed: {e2}")
+            raise
+
+async def safe_send(bot, chat_id, text, **kwargs):
+    """Send message with retry on rate limit / network error."""
+    for attempt in range(3):
+        try:
+            return await bot.send_message(chat_id=chat_id, text=text, **kwargs)
+        except RetryAfter as e:
+            logger.warning(f"Rate limited, waiting {e.retry_after}s...")
+            await asyncio.sleep(e.retry_after + 1)
+        except (TimedOut, NetworkError) as e:
+            logger.warning(f"Network error (attempt {attempt+1}): {e}")
+            await asyncio.sleep(2 ** attempt)
+        except TelegramError as e:
+            logger.error(f"Telegram error: {e}")
+            raise
+    raise Exception(f"Failed to send to {chat_id} after 3 attempts")
+
+# ─── Handlers ────────────────────────────────────────────────────
+async def track_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        result = update.my_chat_member
+        if not result:
+            return
+        chat = result.chat
+        new_status = result.new_chat_member.status
+        if chat.type != Chat.CHANNEL:
+            return
+        chat_id = chat.id
+        chat_title = chat.title or str(chat_id)
+        chat_username = chat.username or None
+        if new_status == "administrator":
+            if not safe_db_call(channels_col.find_one, {"channel_id": chat_id}):
+                safe_db_call(channels_col.insert_one, {
+                    "channel_id": chat_id,
+                    "title": chat_title,
+                    "username": chat_username
+                })
+                logger.info(f"✅ Channel add: {chat_title} ({chat_id})")
+        elif new_status in ("left", "kicked", "member", "restricted"):
+            safe_db_call(channels_col.delete_one, {"channel_id": chat_id})
+            logger.info(f"🗑️ Channel remove: {chat_title} ({chat_id})")
+    except Exception as e:
+        logger.error(f"track_channel error: {e}")
+
+async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        user = update.effective_user
+        if user.id == OWNER_ID:
+            await update.message.reply_text(
+                "👋 *Bot Ready!*\n\n"
+                "🔧 Bot ko channel mein Admin banao → auto track!\n\n"
+                "📌 *Commands:*\n"
+                "/listchannels — sabhi channels dekho\n"
+                "/target `3` — 3 links collect karke post karo\n"
+                "/deleteall — last post ke saare links delete karo\n"
+                "/delete `link` — kisi bhi post ko saare channels se delete karo\n"
+                "/pin `2` — last post ka 2nd link pin karo\n"
+                "/fixchannels — channels ka username fix karo\n"
+                "/cancel — session cancel karo",
+                parse_mode="Markdown"
             )
-            updated += 1
-        except Exception as e:
-            print(f"Error {ch_id}: {e}")
-        await asyncio.sleep(0.3)
-    await update.message.reply_text(f"✅ {updated} channels update ho gaye! Ab /listchannels try karo.")
+        else:
+            owner = await ctx.bot.get_chat(OWNER_ID)
+            owner_username = f"@{owner.username}" if owner.username else "Admin"
+            await update.message.reply_text(
+                "🔒 *Premium Required!*\n\n"
+                "Is bot ka use karne ke liye *Premium* lena hoga.\n\n"
+                f"📩 Contact karo: {owner_username}",
+                parse_mode="Markdown"
+            )
+    except Exception as e:
+        logger.error(f"start error: {e}")
 
-async def target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("❌ Usage: `/target 3`", parse_mode="Markdown")
-        return
-    count = int(context.args[0])
-    if count < 1 or count > 20:
-        await update.message.reply_text("❌ 1 se 20 ke beech number do!")
-        return
-    user_id = update.effective_user.id
-    sessions_col.delete_one({"user_id": user_id})
-    sessions_col.insert_one({"user_id": user_id, "target": count, "links": []})
-    await update.message.reply_text(
-        f"🎯 Target: *{count} links*\n\nAb *1st link* bhejo 👇",
-        parse_mode="Markdown"
-    )
-    return WAITING_LINKS
-
-async def collect_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    user_id = update.effective_user.id
-    session = sessions_col.find_one({"user_id": user_id})
-    if not session:
-        return ConversationHandler.END
-    text = update.message.text.strip()
-    links = session["links"]
-    links.append(text)
-    sessions_col.update_one({"user_id": user_id}, {"$set": {"links": links}})
-    received = len(links)
-    total = session["target"]
-    if received < total:
+    try:
+        channels = list(safe_db_call(channels_col.find))
+        if not channels:
+            await update.message.reply_text("📭 Kisi channel mein admin nahi hoon abhi.")
+            return
+        lines = []
+        for doc in channels:
+            ch_id = doc["channel_id"]
+            title = doc.get("title", "Unknown")
+            username = doc.get("username", None)
+            display = f"@{username}" if username else "Private (no username)"
+            lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Username: {display}")
         await update.message.reply_text(
-            f"✅ Link {received} saved!\n\nAb *{received + 1}st link* bhejo 👇",
+            f"📋 *Channels ({len(channels)}):*\n\n" + "\n\n".join(lines),
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        logger.error(f"list_channels error: {e}")
+        await update.message.reply_text("❌ Error aaya, thodi der baad try karo.")
+
+async def fix_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    try:
+        channels = list(safe_db_call(channels_col.find))
+        if not channels:
+            await update.message.reply_text("❌ Koi channel nahi hai.")
+            return
+        updated = 0
+        for doc in channels:
+            ch_id = doc["channel_id"]
+            try:
+                chat = await ctx.bot.get_chat(ch_id)
+                username = chat.username or None
+                safe_db_call(
+                    channels_col.update_one,
+                    {"channel_id": ch_id},
+                    {"$set": {"username": username, "title": chat.title}}
+                )
+                updated += 1
+            except Exception as e:
+                logger.error(f"fix_channels error for {ch_id}: {e}")
+            await asyncio.sleep(0.3)
+        await update.message.reply_text(f"✅ {updated} channels update ho gaye! Ab /listchannels try karo.")
+    except Exception as e:
+        logger.error(f"fix_channels error: {e}")
+        await update.message.reply_text("❌ Error aaya.")
+
+async def target(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return ConversationHandler.END
+    try:
+        if not ctx.args or not ctx.args[0].isdigit():
+            await update.message.reply_text("❌ Usage: `/target 3`", parse_mode="Markdown")
+            return ConversationHandler.END
+        count = int(ctx.args[0])
+        if count < 1 or count > 20:
+            await update.message.reply_text("❌ 1 se 20 ke beech number do!")
+            return ConversationHandler.END
+        user_id = update.effective_user.id
+        safe_db_call(sessions_col.delete_one, {"user_id": user_id})
+        safe_db_call(sessions_col.insert_one, {"user_id": user_id, "target": count, "links": []})
+        await update.message.reply_text(
+            f"🎯 Target: *{count} links*\n\nAb *1st link* bhejo 👇",
             parse_mode="Markdown"
         )
         return WAITING_LINKS
-    else:
-        await update.message.reply_text(f"✅ Saare {total} links mil gaye! Posting shuru... 🚀")
-        await post_to_channels(update, links)
-        sessions_col.delete_one({"user_id": user_id})
+    except Exception as e:
+        logger.error(f"target error: {e}")
+        await update.message.reply_text("❌ Error aaya.")
         return ConversationHandler.END
 
-async def post_to_channels(update: Update, links: list):
-    channels = list(channels_col.find())
-    if not channels:
-        await update.message.reply_text("❌ Kisi channel mein admin nahi hoon!")
-        return
-    posts_col.delete_many({})
-    success = 0
-    failed = []
-    for ch in channels:
-        ch_id = ch["channel_id"]
-        ch_title = ch.get("title", str(ch_id))
-        msg_ids = []
-        try:
-            for link in links:
-                msg = await update.get_bot().send_message(chat_id=ch_id, text=link)
-                msg_ids.append(msg.message_id)
-                await asyncio.sleep(0.4)
-            posts_col.insert_one({
-                "channel_id": ch_id,
-                "title": ch_title,
-                "message_ids": msg_ids,
-                "links": links
-            })
-            success += 1
-        except Exception as e:
-            failed.append(f"{ch_title} — {str(e)[:50]}")
-    msg = f"🎉 *Done!* {success}/{len(channels)} channels mein post ho gaya!\n"
-    if failed:
-        msg += "\n❌ *Failed:*\n" + "\n".join(failed)
-    msg += "\n\n💡 `/deleteall` se delete · `/pin 2` se pin karo"
-    await update.message.reply_text(msg, parse_mode="Markdown")
-
-async def delete_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def collect_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
-        return
-    posts = list(posts_col.find())
-    if not posts:
-        await update.message.reply_text("❌ Koi post record nahi mila. Pehle /target se post karo.")
-        return
-    success = 0
-    failed = []
-    for post in posts:
-        ch_id = post["channel_id"]
-        ch_title = post.get("title", str(ch_id))
-        try:
-            for msg_id in post["message_ids"]:
-                await update.get_bot().delete_message(chat_id=ch_id, message_id=msg_id)
-                await asyncio.sleep(0.3)
-            success += 1
-        except Exception as e:
-            failed.append(f"{ch_title} — {str(e)[:50]}")
-    posts_col.delete_many({})
-    msg = f"🗑️ *Deleted!* {success}/{len(posts)} channels se links delete ho gaye!\n"
-    if failed:
-        msg += "\n❌ *Failed:*\n" + "\n".join(failed)
-    await update.message.reply_text(msg, parse_mode="Markdown")
-
-async def delete_specific(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    if not context.args:
-        await update.message.reply_text(
-            "❌ Usage: `/delete https://t.me/channelname/123`\n\nMessage pe right click → Copy Link → yahan paste karo",
-            parse_mode="Markdown"
-        )
-        return
-    link = context.args[0]
-    match = re.search(r't\.me/(?:c/\d+|[^/]+)/(\d+)', link)
-    if not match:
-        await update.message.reply_text("❌ Valid Telegram message link nahi hai!")
-        return
-    msg_id = int(match.group(1))
-    channels = list(channels_col.find())
-    if not channels:
-        await update.message.reply_text("❌ Koi channel tracked nahi hai!")
-        return
-    success = 0
-    failed = []
-    for ch in channels:
-        ch_id = ch["channel_id"]
-        ch_title = ch.get("title", str(ch_id))
-        try:
-            await update.get_bot().delete_message(chat_id=ch_id, message_id=msg_id)
-            success += 1
-        except Exception as e:
-            failed.append(f"{ch_title} — {str(e)[:50]}")
-        await asyncio.sleep(0.3)
-    msg = f"🗑️ *Deleted!* {success}/{len(channels)} channels se message delete ho gaya!\n"
-    if failed:
-        msg += "\n❌ *Failed:*\n" + "\n".join(failed)
-    await update.message.reply_text(msg, parse_mode="Markdown")
-
-async def pin_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_owner(update):
-        return
-    if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("❌ Usage: `/pin 2`", parse_mode="Markdown")
-        return
-    pin_index = int(context.args[0]) - 1
-    posts = list(posts_col.find())
-    if not posts:
-        await update.message.reply_text("❌ Koi post record nahi mila. Pehle /target se post karo.")
-        return
-    total_links = len(posts[0]["message_ids"])
-    if pin_index < 0 or pin_index >= total_links:
-        await update.message.reply_text(
-            f"❌ Invalid! Last post mein *{total_links}* links hain. 1 se {total_links} ke beech do.",
-            parse_mode="Markdown"
-        )
-        return
-    success = 0
-    failed = []
-    for post in posts:
-        ch_id = post["channel_id"]
-        ch_title = post.get("title", str(ch_id))
-        try:
-            msg_id = post["message_ids"][pin_index]
-            await update.get_bot().pin_chat_message(
-                chat_id=ch_id,
-                message_id=msg_id,
-                disable_notification=True
+        return ConversationHandler.END
+    try:
+        user_id = update.effective_user.id
+        session = safe_db_call(sessions_col.find_one, {"user_id": user_id})
+        if not session:
+            return ConversationHandler.END
+        text = update.message.text.strip()
+        links = session["links"]
+        links.append(text)
+        safe_db_call(sessions_col.update_one, {"user_id": user_id}, {"$set": {"links": links}})
+        received = len(links)
+        total = session["target"]
+        if received < total:
+            await update.message.reply_text(
+                f"✅ Link {received} saved!\n\nAb *{received + 1}st link* bhejo 👇",
+                parse_mode="Markdown"
             )
-            success += 1
-        except Exception as e:
-            failed.append(f"{ch_title} — {str(e)[:50]}")
-        await asyncio.sleep(0.3)
-    msg = f"📌 *Pinned!* {success}/{len(posts)} channels mein link {pin_index + 1} pin ho gaya!\n"
-    if failed:
-        msg += "\n❌ *Failed:*\n" + "\n".join(failed)
-    await update.message.reply_text(msg, parse_mode="Markdown")
+            return WAITING_LINKS
+        else:
+            await update.message.reply_text(f"✅ Saare {total} links mil gaye! Posting shuru... 🚀")
+            await post_to_channels(update, links, bot=ctx.bot)
+            safe_db_call(sessions_col.delete_one, {"user_id": user_id})
+            return ConversationHandler.END
+    except Exception as e:
+        logger.error(f"collect_link error: {e}")
+        await update.message.reply_text("❌ Error aaya, /cancel karke dobara try karo.")
+        return ConversationHandler.END
 
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def post_to_channels(update: Update, links: list, bot=None):
+    try:
+        channels = list(safe_db_call(channels_col.find))
+        if not channels:
+            await update.message.reply_text("❌ Kisi channel mein admin nahi hoon!")
+            return
+        safe_db_call(posts_col.delete_many, {})
+        success = 0
+        failed = []
+        for ch in channels:
+            ch_id = ch["channel_id"]
+            ch_title = ch.get("title", str(ch_id))
+            msg_ids = []
+            try:
+                for link in links:
+                    msg = await safe_send(bot or update.get_bot(), ch_id, link)
+                    msg_ids.append(msg.message_id)
+                    await asyncio.sleep(0.4)
+                safe_db_call(posts_col.insert_one, {
+                    "channel_id": ch_id,
+                    "title": ch_title,
+                    "message_ids": msg_ids,
+                    "links": links
+                })
+                success += 1
+            except Exception as e:
+                failed.append(f"{ch_title} — {str(e)[:50]}")
+                logger.error(f"post_to_channels failed for {ch_title}: {e}")
+        msg = f"🎉 *Done!* {success}/{len(channels)} channels mein post ho gaya!\n"
+        if failed:
+            msg += "\n❌ *Failed:*\n" + "\n".join(failed)
+        msg += "\n\n💡 `/deleteall` se delete · `/pin 2` se pin karo"
+        await update.message.reply_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        logger.error(f"post_to_channels error: {e}")
+        await update.message.reply_text("❌ Posting mein error aaya.")
+
+async def delete_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
-    sessions_col.delete_one({"user_id": update.effective_user.id})
-    await update.message.reply_text("❌ Session cancel ho gaya.")
+    try:
+        posts = list(safe_db_call(posts_col.find))
+        if not posts:
+            await update.message.reply_text("❌ Koi post record nahi mila. Pehle /target se post karo.")
+            return
+        success = 0
+        failed = []
+        for post in posts:
+            ch_id = post["channel_id"]
+            ch_title = post.get("title", str(ch_id))
+            try:
+                for msg_id in post["message_ids"]:
+                    await ctx.bot.delete_message(chat_id=ch_id, message_id=msg_id)
+                    await asyncio.sleep(0.3)
+                success += 1
+            except Exception as e:
+                failed.append(f"{ch_title} — {str(e)[:50]}")
+        safe_db_call(posts_col.delete_many, {})
+        msg = f"🗑️ *Deleted!* {success}/{len(posts)} channels se links delete ho gaye!\n"
+        if failed:
+            msg += "\n❌ *Failed:*\n" + "\n".join(failed)
+        await update.message.reply_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        logger.error(f"delete_all error: {e}")
+        await update.message.reply_text("❌ Delete mein error aaya.")
+
+async def delete_specific(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    try:
+        if not ctx.args:
+            await update.message.reply_text(
+                "❌ Usage: `/delete https://t.me/channelname/123`\n\nMessage pe right click → Copy Link → yahan paste karo",
+                parse_mode="Markdown"
+            )
+            return
+        link = ctx.args[0]
+        match = re.search(r't\.me/(?:c/\d+|[^/]+)/(\d+)', link)
+        if not match:
+            await update.message.reply_text("❌ Valid Telegram message link nahi hai!")
+            return
+        msg_id = int(match.group(1))
+        channels = list(safe_db_call(channels_col.find))
+        if not channels:
+            await update.message.reply_text("❌ Koi channel tracked nahi hai!")
+            return
+        success = 0
+        failed = []
+        for ch in channels:
+            ch_id = ch["channel_id"]
+            ch_title = ch.get("title", str(ch_id))
+            try:
+                await ctx.bot.delete_message(chat_id=ch_id, message_id=msg_id)
+                success += 1
+            except Exception as e:
+                failed.append(f"{ch_title} — {str(e)[:50]}")
+            await asyncio.sleep(0.3)
+        msg = f"🗑️ *Deleted!* {success}/{len(channels)} channels se message delete ho gaya!\n"
+        if failed:
+            msg += "\n❌ *Failed:*\n" + "\n".join(failed)
+        await update.message.reply_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        logger.error(f"delete_specific error: {e}")
+        await update.message.reply_text("❌ Delete mein error aaya.")
+
+async def pin_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    try:
+        if not ctx.args or not ctx.args[0].isdigit():
+            await update.message.reply_text("❌ Usage: `/pin 2`", parse_mode="Markdown")
+            return
+        pin_index = int(ctx.args[0]) - 1
+        posts = list(safe_db_call(posts_col.find))
+        if not posts:
+            await update.message.reply_text("❌ Koi post record nahi mila. Pehle /target se post karo.")
+            return
+        total_links = len(posts[0]["message_ids"])
+        if pin_index < 0 or pin_index >= total_links:
+            await update.message.reply_text(
+                f"❌ Invalid! Last post mein *{total_links}* links hain. 1 se {total_links} ke beech do.",
+                parse_mode="Markdown"
+            )
+            return
+        success = 0
+        failed = []
+        for post in posts:
+            ch_id = post["channel_id"]
+            ch_title = post.get("title", str(ch_id))
+            try:
+                msg_id = post["message_ids"][pin_index]
+                await ctx.bot.pin_chat_message(
+                    chat_id=ch_id,
+                    message_id=msg_id,
+                    disable_notification=True
+                )
+                success += 1
+            except Exception as e:
+                failed.append(f"{ch_title} — {str(e)[:50]}")
+            await asyncio.sleep(0.3)
+        msg = f"📌 *Pinned!* {success}/{len(posts)} channels mein link {pin_index + 1} pin ho gaya!\n"
+        if failed:
+            msg += "\n❌ *Failed:*\n" + "\n".join(failed)
+        await update.message.reply_text(msg, parse_mode="Markdown")
+    except Exception as e:
+        logger.error(f"pin_link error: {e}")
+        await update.message.reply_text("❌ Pin mein error aaya.")
+
+async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return ConversationHandler.END
+    try:
+        safe_db_call(sessions_col.delete_one, {"user_id": update.effective_user.id})
+        await update.message.reply_text("❌ Session cancel ho gaya.")
+    except Exception as e:
+        logger.error(f"cancel error: {e}")
     return ConversationHandler.END
 
-async def main():
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
+async def error_handler(update: object, ctx: ContextTypes.DEFAULT_TYPE):
+    """Global error handler — bot band nahi hoga ab."""
+    logger.error(f"❌ Unhandled error: {ctx.error}", exc_info=ctx.error)
+    if isinstance(ctx.error, (NetworkError, TimedOut)):
+        logger.warning("⚠️ Network issue — bot retry karega automatically.")
+        return
+    if isinstance(update, Update) and update.effective_message:
+        try:
+            await update.effective_message.reply_text("⚠️ Kuch error aaya, dobara try karo.")
+        except Exception:
+            pass
+
+# ─── Main ────────────────────────────────────────────────────────
+def main():
+    app = (
+        ApplicationBuilder()
+        .token(BOT_TOKEN)
+        .connect_timeout(30)
+        .read_timeout(30)
+        .write_timeout(30)
+        .pool_timeout(30)
+        .build()
+    )
+
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("target", target)],
         states={
@@ -312,7 +439,9 @@ async def main():
         fallbacks=[CommandHandler("cancel", cancel)],
         per_user=True,
         per_chat=True,
+        allow_reentry=True,
     )
+
     app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("listchannels", list_channels))
@@ -321,8 +450,14 @@ async def main():
     app.add_handler(CommandHandler("delete", delete_specific))
     app.add_handler(CommandHandler("pin", pin_link))
     app.add_handler(conv_handler)
-    print("✅ Bot chalu ho gaya!")
-    await app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.add_error_handler(error_handler)
+
+    logger.info("✅ Bot chalu ho gaya!")
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=True,
+        poll_interval=1.0,
+    )
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()
