@@ -158,11 +158,10 @@ async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             title = doc.get("title", "Unknown")
             username = doc.get("username", None)
             display = f"@{username}" if username else "Private (no username)"
-            lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Username: {display}")
+            lines.append(f"• {title}\n  ID: {ch_id}\n  Username: {display}")
         await update.message.reply_text(
-            f"📋 *Channels ({len(channels)}):*\n\n" + "\n\n".join(lines),
-            parse_mode="Markdown"
-        )
+            f"📋 Channels ({len(channels)}):\n\n" + "\n\n".join(lines)
+)
     except Exception as e:
         logger.error(f"list_channels error: {e}")
         await update.message.reply_text("❌ Error aaya, thodi der baad try karo.")
