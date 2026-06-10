@@ -26,7 +26,7 @@ WAITING_LINKS = 1
 def is_owner(update: Update) -> bool:
     return update.effective_user.id == OWNER_ID
 
-async def track_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def track_channel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     result = update.my_chat_member
     if not result:
         return
@@ -49,7 +49,7 @@ async def track_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         channels_col.delete_one({"channel_id": chat_id})
         print(f"🗑️ Channel remove: {chat_title} ({chat_id})")
 
-async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if user.id == OWNER_ID:
         await update.message.reply_text(
@@ -66,7 +66,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown"
         )
     else:
-        owner = await ctx.bot.get_chat(OWNER_ID)
+        owner = await context.bot.get_chat(OWNER_ID)
         owner_username = f"@{owner.username}" if owner.username else "Admin"
         await update.message.reply_text(
             "🔒 *Premium Required!*\n\n"
@@ -75,7 +75,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             parse_mode="Markdown"
         )
 
-async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def list_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
     channels = list(channels_col.find())
@@ -97,7 +97,7 @@ async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parse_mode="Markdown"
     )
 
-async def fix_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def fix_channels(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
     channels = list(channels_col.find())
@@ -108,7 +108,7 @@ async def fix_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for doc in channels:
         ch_id = doc["channel_id"]
         try:
-            chat = await ctx.bot.get_chat(ch_id)
+            chat = await context.bot.get_chat(ch_id)
             username = chat.username or None
             channels_col.update_one(
                 {"channel_id": ch_id},
@@ -120,13 +120,13 @@ async def fix_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await asyncio.sleep(0.3)
     await update.message.reply_text(f"✅ {updated} channels update ho gaye! Ab /listchannels try karo.")
 
-async def target(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def target(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
-    if not ctx.args or not ctx.args[0].isdigit():
+    if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("❌ Usage: `/target 3`", parse_mode="Markdown")
         return
-    count = int(ctx.args[0])
+    count = int(context.args[0])
     if count < 1 or count > 20:
         await update.message.reply_text("❌ 1 se 20 ke beech number do!")
         return
@@ -139,7 +139,7 @@ async def target(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     )
     return WAITING_LINKS
 
-async def collect_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def collect_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
     user_id = update.effective_user.id
@@ -196,7 +196,7 @@ async def post_to_channels(update: Update, links: list):
     msg += "\n\n💡 `/deleteall` se delete · `/pin 2` se pin karo"
     await update.message.reply_text(msg, parse_mode="Markdown")
 
-async def delete_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def delete_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
     posts = list(posts_col.find())
@@ -221,16 +221,16 @@ async def delete_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         msg += "\n❌ *Failed:*\n" + "\n".join(failed)
     await update.message.reply_text(msg, parse_mode="Markdown")
 
-async def delete_specific(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def delete_specific(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
-    if not ctx.args:
+    if not context.args:
         await update.message.reply_text(
             "❌ Usage: `/delete https://t.me/channelname/123`\n\nMessage pe right click → Copy Link → yahan paste karo",
             parse_mode="Markdown"
         )
         return
-    link = ctx.args[0]
+    link = context.args[0]
     match = re.search(r't\.me/(?:c/\d+|[^/]+)/(\d+)', link)
     if not match:
         await update.message.reply_text("❌ Valid Telegram message link nahi hai!")
@@ -256,13 +256,13 @@ async def delete_specific(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         msg += "\n❌ *Failed:*\n" + "\n".join(failed)
     await update.message.reply_text(msg, parse_mode="Markdown")
 
-async def pin_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def pin_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
-    if not ctx.args or not ctx.args[0].isdigit():
+    if not context.args or not context.args[0].isdigit():
         await update.message.reply_text("❌ Usage: `/pin 2`", parse_mode="Markdown")
         return
-    pin_index = int(ctx.args[0]) - 1
+    pin_index = int(context.args[0]) - 1
     posts = list(posts_col.find())
     if not posts:
         await update.message.reply_text("❌ Koi post record nahi mila. Pehle /target se post karo.")
@@ -295,14 +295,14 @@ async def pin_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         msg += "\n❌ *Failed:*\n" + "\n".join(failed)
     await update.message.reply_text(msg, parse_mode="Markdown")
 
-async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
     sessions_col.delete_one({"user_id": update.effective_user.id})
     await update.message.reply_text("❌ Session cancel ho gaya.")
     return ConversationHandler.END
 
-def main():
+async def main():
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("target", target)],
@@ -322,7 +322,7 @@ def main():
     app.add_handler(CommandHandler("pin", pin_link))
     app.add_handler(conv_handler)
     print("✅ Bot chalu ho gaya!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    await app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
