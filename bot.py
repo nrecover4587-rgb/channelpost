@@ -1,7 +1,6 @@
 import os
 import asyncio
 import re
-import logging
 from telegram import Update, Chat
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler,
@@ -9,12 +8,6 @@ from telegram.ext import (
 )
 from pymongo import MongoClient
 from dotenv import load_dotenv
-
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
-)
-logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -51,10 +44,10 @@ async def track_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "title": chat_title,
                 "username": chat_username
             })
-            logger.info(f"✅ Channel add: {chat_title} ({chat_id})")
+            print(f"✅ Channel add: {chat_title} ({chat_id})")
     elif new_status in ("left", "kicked", "member", "restricted"):
         channels_col.delete_one({"channel_id": chat_id})
-        logger.info(f"🗑️ Channel remove: {chat_title} ({chat_id})")
+        print(f"🗑️ Channel remove: {chat_title} ({chat_id})")
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -94,7 +87,10 @@ async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ch_id = doc["channel_id"]
         title = doc.get("title", "Unknown")
         username = doc.get("username", None)
-        display = f"@{username}" if username else "Private (no username)"
+        if username:
+            display = f"@{username}"
+        else:
+            display = "Private (no username)"
         lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Username: {display}")
     await update.message.reply_text(
         f"📋 *Channels ({len(channels)}):*\n\n" + "\n\n".join(lines),
@@ -113,13 +109,14 @@ async def fix_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         ch_id = doc["channel_id"]
         try:
             chat = await ctx.bot.get_chat(ch_id)
+            username = chat.username or None
             channels_col.update_one(
                 {"channel_id": ch_id},
-                {"$set": {"username": chat.username or None, "title": chat.title}}
+                {"$set": {"username": username, "title": chat.title}}
             )
             updated += 1
         except Exception as e:
-            logger.error(f"Error {ch_id}: {e}")
+            print(f"Error {ch_id}: {e}")
         await asyncio.sleep(0.3)
     await update.message.reply_text(f"✅ {updated} channels update ho gaye! Ab /listchannels try karo.")
 
@@ -181,7 +178,7 @@ async def post_to_channels(update: Update, links: list):
         msg_ids = []
         try:
             for link in links:
-                msg = await update.get_bot().send_message(chat_id=ch_id, text=link, parse_mode=None)
+                msg = await update.get_bot().send_message(chat_id=ch_id, text=link)
                 msg_ids.append(msg.message_id)
                 await asyncio.sleep(0.4)
             posts_col.insert_one({
@@ -229,7 +226,7 @@ async def delete_specific(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     if not ctx.args:
         await update.message.reply_text(
-            "❌ Usage: `/delete https://t.me/channelname/123`",
+            "❌ Usage: `/delete https://t.me/channelname/123`\n\nMessage pe right click → Copy Link → yahan paste karo",
             parse_mode="Markdown"
         )
         return
@@ -306,33 +303,26 @@ async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     return ConversationHandler.END
 
 def main():
-    while True:
-        try:
-            logger.info("Bot start ho raha hai...")
-            app = ApplicationBuilder().token(BOT_TOKEN).build()
-            conv_handler = ConversationHandler(
-                entry_points=[CommandHandler("target", target)],
-                states={
-                    WAITING_LINKS: [MessageHandler(filters.TEXT & ~filters.COMMAND, collect_link)],
-                },
-                fallbacks=[CommandHandler("cancel", cancel)],
-                per_user=True,
-                per_chat=True,
-            )
-            app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
-            app.add_handler(CommandHandler("start", start))
-            app.add_handler(CommandHandler("listchannels", list_channels))
-            app.add_handler(CommandHandler("fixchannels", fix_channels))
-            app.add_handler(CommandHandler("deleteall", delete_all))
-            app.add_handler(CommandHandler("delete", delete_specific))
-            app.add_handler(CommandHandler("pin", pin_link))
-            app.add_handler(conv_handler)
-            app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
-        except Exception as e:
-            logger.error(f"Bot crash ho gaya: {e}")
-            logger.info("5 second mein restart ho raha hai...")
-            import time
-            time.sleep(5)
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    conv_handler = ConversationHandler(
+        entry_points=[CommandHandler("target", target)],
+        states={
+            WAITING_LINKS: [MessageHandler(filters.TEXT & ~filters.COMMAND, collect_link)],
+        },
+        fallbacks=[CommandHandler("cancel", cancel)],
+        per_user=True,
+        per_chat=True,
+    )
+    app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("listchannels", list_channels))
+    app.add_handler(CommandHandler("fixchannels", fix_channels))
+    app.add_handler(CommandHandler("deleteall", delete_all))
+    app.add_handler(CommandHandler("delete", delete_specific))
+    app.add_handler(CommandHandler("pin", pin_link))
+    app.add_handler(conv_handler)
+    print("✅ Bot chalu ho gaya!")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
