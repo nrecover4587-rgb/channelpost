@@ -61,6 +61,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             "/deleteall — last post ke saare links delete karo\n"
             "/delete `link` — kisi bhi post ko saare channels se delete karo\n"
             "/pin `2` — last post ka 2nd link pin karo\n"
+            "/fixchannels — channels ka username fix karo\n"
             "/cancel — session cancel karo",
             parse_mode="Markdown"
         )
@@ -89,12 +90,35 @@ async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if username:
             display = f"@{username}"
         else:
-            display = "Private channel (no username)"
+            display = "Private (no username)"
         lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Username: {display}")
     await update.message.reply_text(
         f"📋 *Channels ({len(channels)}):*\n\n" + "\n\n".join(lines),
         parse_mode="Markdown"
     )
+
+async def fix_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    channels = list(channels_col.find())
+    if not channels:
+        await update.message.reply_text("❌ Koi channel nahi hai.")
+        return
+    updated = 0
+    for doc in channels:
+        ch_id = doc["channel_id"]
+        try:
+            chat = await ctx.bot.get_chat(ch_id)
+            username = chat.username or None
+            channels_col.update_one(
+                {"channel_id": ch_id},
+                {"$set": {"username": username, "title": chat.title}}
+            )
+            updated += 1
+        except Exception as e:
+            print(f"Error {ch_id}: {e}")
+        await asyncio.sleep(0.3)
+    await update.message.reply_text(f"✅ {updated} channels update ho gaye! Ab /listchannels try karo.")
 
 async def target(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
@@ -292,6 +316,7 @@ def main():
     app.add_handler(ChatMemberHandler(track_channel, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("listchannels", list_channels))
+    app.add_handler(CommandHandler("fixchannels", fix_channels))
     app.add_handler(CommandHandler("deleteall", delete_all))
     app.add_handler(CommandHandler("delete", delete_specific))
     app.add_handler(CommandHandler("pin", pin_link))
