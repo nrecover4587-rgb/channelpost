@@ -1,5 +1,6 @@
 import os
 import asyncio
+import re
 from telegram import Update, Chat
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler,
@@ -53,6 +54,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "/listchannels — sabhi channels dekho\n"
         "/target `3` — 3 links collect karke post karo\n"
         "/deleteall — last post ke saare links delete karo\n"
+        "/delete `link` — kisi bhi post ko saare channels se delete karo\n"
         "/pin `2` — last post ka 2nd link pin karo\n"
         "/cancel — session cancel karo",
         parse_mode="Markdown"
@@ -65,9 +67,18 @@ async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not channels:
         await update.message.reply_text("📭 Kisi channel mein admin nahi hoon abhi.")
         return
-    lines = [f"• {doc.get('title', 'Unknown')} (`{doc['channel_id']}`)" for doc in channels]
+    lines = []
+    for doc in channels:
+        ch_id = doc["channel_id"]
+        title = doc.get("title", "Unknown")
+        if str(ch_id).startswith("-100"):
+            pure_id = str(ch_id)[4:]
+            link = f"https://t.me/c/{pure_id}/1"
+        else:
+            link = "Private channel"
+        lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Link: {link}")
     await update.message.reply_text(
-        f"📋 *Channels ({len(channels)}):*\n\n" + "\n".join(lines),
+        f"📋 *Channels ({len(channels)}):*\n\n" + "\n\n".join(lines),
         parse_mode="Markdown"
     )
 
@@ -172,6 +183,41 @@ async def delete_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         msg += "\n❌ *Failed:*\n" + "\n".join(failed)
     await update.message.reply_text(msg, parse_mode="Markdown")
 
+async def delete_specific(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    if not ctx.args:
+        await update.message.reply_text(
+            "❌ Usage: `/delete https://t.me/channelname/123`\n\nMessage pe right click → Copy Link → yahan paste karo",
+            parse_mode="Markdown"
+        )
+        return
+    link = ctx.args[0]
+    match = re.search(r't\.me/(?:c/\d+|[^/]+)/(\d+)', link)
+    if not match:
+        await update.message.reply_text("❌ Valid Telegram message link nahi hai!")
+        return
+    msg_id = int(match.group(1))
+    channels = list(channels_col.find())
+    if not channels:
+        await update.message.reply_text("❌ Koi channel tracked nahi hai!")
+        return
+    success = 0
+    failed = []
+    for ch in channels:
+        ch_id = ch["channel_id"]
+        ch_title = ch.get("title", str(ch_id))
+        try:
+            await update.get_bot().delete_message(chat_id=ch_id, message_id=msg_id)
+            success += 1
+        except Exception as e:
+            failed.append(f"{ch_title} — {str(e)[:50]}")
+        await asyncio.sleep(0.3)
+    msg = f"🗑️ *Deleted!* {success}/{len(channels)} channels se message delete ho gaya!\n"
+    if failed:
+        msg += "\n❌ *Failed:*\n" + "\n".join(failed)
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
 async def pin_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return
@@ -233,6 +279,7 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("listchannels", list_channels))
     app.add_handler(CommandHandler("deleteall", delete_all))
+    app.add_handler(CommandHandler("delete", delete_specific))
     app.add_handler(CommandHandler("pin", pin_link))
     app.add_handler(conv_handler)
     print("✅ Bot chalu ho gaya!")
