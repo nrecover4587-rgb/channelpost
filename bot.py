@@ -36,9 +36,14 @@ async def track_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
     chat_id = chat.id
     chat_title = chat.title or str(chat_id)
+    chat_username = chat.username or None
     if new_status == "administrator":
         if not channels_col.find_one({"channel_id": chat_id}):
-            channels_col.insert_one({"channel_id": chat_id, "title": chat_title})
+            channels_col.insert_one({
+                "channel_id": chat_id,
+                "title": chat_title,
+                "username": chat_username
+            })
             print(f"✅ Channel add: {chat_title} ({chat_id})")
     elif new_status in ("left", "kicked", "member", "restricted"):
         channels_col.delete_one({"channel_id": chat_id})
@@ -80,12 +85,12 @@ async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     for doc in channels:
         ch_id = doc["channel_id"]
         title = doc.get("title", "Unknown")
-        if str(ch_id).startswith("-100"):
-            pure_id = str(ch_id)[4:]
-            link = f"https://t.me/c/{pure_id}/1"
+        username = doc.get("username", None)
+        if username:
+            display = f"@{username}"
         else:
-            link = "Private channel"
-        lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Link: {link}")
+            display = "Private channel (no username)"
+        lines.append(f"• *{title}*\n  ID: `{ch_id}`\n  Username: {display}")
     await update.message.reply_text(
         f"📋 *Channels ({len(channels)}):*\n\n" + "\n\n".join(lines),
         parse_mode="Markdown"
