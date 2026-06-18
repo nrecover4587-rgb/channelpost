@@ -305,7 +305,7 @@ async def delete_all(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     await asyncio.sleep(0.3)
                 success += 1
             except Exception as e:
-                failed.append(f"{ch_title} — {str(e)[:50]}")
+                failed.append(f"{ch_title} (chat_id={ch_id}, msg_id={msg_id}) — {str(e)}")
         safe_db_call(posts_col.delete_many, {})
         msg = f"🗑️ *Deleted!* {success}/{len(posts)} channels se links delete ho gaye!\n"
         if failed:
