@@ -129,6 +129,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "/delete `link` — kisi bhi post ko saare channels se delete karo\n"
                 "/pin `2` — last post ka 2nd link pin karo\n"
                 "/fixchannels — channels ka username fix karo\n"
+                "/checkperms — bot ki delete permission check karo\n"
                 "/cancel — session cancel karo",
                 parse_mode="Markdown"
             )
@@ -396,6 +397,39 @@ async def pin_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         logger.error(f"pin_link error: {e}")
         await update.message.reply_text("❌ Pin mein error aaya.")
 
+async def check_perms(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    try:
+        channels = list(safe_db_call(channels_col.find))
+        if not channels:
+            await update.message.reply_text("❌ Koi channel tracked nahi hai!")
+            return
+        lines = []
+        for ch in channels:
+            ch_id = ch["channel_id"]
+            ch_title = ch.get("title", str(ch_id))
+            try:
+                member = await ctx.bot.get_chat_member(ch_id, ctx.bot.id)
+                status = member.status
+                can_delete = getattr(member, "can_delete_messages", None)
+                can_post = getattr(member, "can_post_messages", None)
+                lines.append(
+                    f"• {ch_title}\n"
+                    f"  Status: {status}\n"
+                    f"  can_delete_messages: {can_delete}\n"
+                    f"  can_post_messages: {can_post}"
+                )
+            except Exception as e:
+                lines.append(f"• {ch_title}\n  ❌ Error: {str(e)[:80]}")
+        await update.message.reply_text(
+            "🔍 *Permission Check:*\n\n" + "\n\n".join(lines),
+            parse_mode="Markdown"
+        )
+    except Exception as e:
+        logger.error(f"check_perms error: {e}")
+        await update.message.reply_text("❌ Error aaya.")
+
 async def cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
         return ConversationHandler.END
@@ -448,6 +482,7 @@ def main():
     app.add_handler(CommandHandler("deleteall", delete_all))
     app.add_handler(CommandHandler("delete", delete_specific))
     app.add_handler(CommandHandler("pin", pin_link))
+    app.add_handler(CommandHandler("checkperms", check_perms))
     app.add_handler(conv_handler)
     app.add_error_handler(error_handler)
 
