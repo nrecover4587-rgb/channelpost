@@ -49,6 +49,10 @@ channels_col = db["channels"]
 sessions_col = db["sessions"]
 posts_col = db["posts"]
 
+# Helpful indexes (safe to call every startup — no-op if already exist)
+channels_col.create_index("channel_id", unique=True)
+sessions_col.create_index("user_id", unique=True)
+
 WAITING_LINKS = 1
 
 # ─── Helper ──────────────────────────────────────────────────────
@@ -130,6 +134,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "/pin `2` — last post ka 2nd link pin karo\n"
                 "/fixchannels — channels ka username fix karo\n"
                 "/checkperms — bot ki delete permission check karo\n"
+                "/addchannel `@username` — purana channel manually add karo\n"
+                "/bulkadd `@ch1 @ch2 ...` — ek saath bahut saare channels add karo\n"
                 "/cancel — session cancel karo",
                 parse_mode="Markdown"
             )
@@ -160,9 +166,22 @@ async def list_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             username = doc.get("username", None)
             display = f"@{username}" if username else "Private (no username)"
             lines.append(f"• {title}\n  ID: {ch_id}\n  Username: {display}")
-        await update.message.reply_text(
-            f"📋 Channels ({len(channels)}):\n\n" + "\n\n".join(lines)
-)
+        # Telegram message limit ~4096 chars — chunk it if list is huge
+        header = f"📋 Channels ({len(channels)}):\n\n"
+        body = "\n\n".join(lines)
+        full = header + body
+        if len(full) <= 4000:
+            await update.message.reply_text(full)
+        else:
+            await update.message.reply_text(header)
+            chunk = ""
+            for line in lines:
+                if len(chunk) + len(line) + 2 > 4000:
+                    await update.message.reply_text(chunk)
+                    chunk = ""
+                chunk += line + "\n\n"
+            if chunk:
+                await update.message.reply_text(chunk)
     except Exception as e:
         logger.error(f"list_channels error: {e}")
         await update.message.reply_text("❌ Error aaya, thodi der baad try karo.")
@@ -194,6 +213,143 @@ async def fix_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.error(f"fix_channels error: {e}")
         await update.message.reply_text("❌ Error aaya.")
+
+async def add_channel_manual(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Manually add an old channel: /addchannel @username or /addchannel -100xxxx"""
+    if not is_owner(update):
+        return
+    try:
+        if not ctx.args:
+            await update.message.reply_text(
+                "❌ Usage: `/addchannel @channelusername`\nya\n`/addchannel -1001234567890`",
+                parse_mode="Markdown"
+            )
+            return
+        target = ctx.args[0]
+        try:
+            chat = await ctx.bot.get_chat(target)
+        except Exception as e:
+            await update.message.reply_text(f"❌ Channel nahi mila: {e}")
+            return
+        if chat.type != Chat.CHANNEL:
+            await update.message.reply_text("❌ Ye channel nahi hai!")
+            return
+        member = await ctx.bot.get_chat_member(chat.id, ctx.bot.id)
+        if member.status != "administrator":
+            await update.message.reply_text("❌ Bot is channel mein admin nahi hai!")
+            return
+        if safe_db_call(channels_col.find_one, {"channel_id": chat.id}):
+            await update.message.reply_text(f"ℹ️ Already tracked: {chat.title}")
+            return
+        safe_db_call(channels_col.insert_one, {
+            "channel_id": chat.id,
+            "title": chat.title or str(chat.id),
+            "username": chat.username or None
+        })
+        await update.message.reply_text(f"✅ Added: {chat.title} ({chat.id})")
+    except Exception as e:
+        logger.error(f"add_channel_manual error: {e}")
+        await update.message.reply_text(f"❌ Error: {e}")
+
+async def bulk_add_channels(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Bulk add channels: /bulkadd @ch1 @ch2 @ch3 ... (space or newline separated)"""
+    if not is_owner(update):
+        return
+    try:
+        text = update.message.text.replace("/bulkadd", "", 1).strip()
+        if not text:
+            await update.message.reply_text(
+                "❌ Usage:\n`/bulkadd @channel1 @channel2 @channel3`\n\n"
+                "ya har line pe ek username (naya message me):\n"
+                "@channel1\n@channel2\n@channel3",
+                parse_mode="Markdown"
+            )
+            return
+
+        usernames = [u.strip() for u in re.split(r'[\s,]+', text) if u.strip()]
+        usernames = list(dict.fromkeys(usernames))  # remove duplicates, keep order
+
+        if not usernames:
+            await update.message.reply_text("❌ Koi valid username nahi mila!")
+            return
+
+        status_msg = await update.message.reply_text(
+            f"⏳ {len(usernames)} channels process ho rahe hain..."
+        )
+
+        added, already, failed = [], [], []
+
+        for uname in usernames:
+            if not uname.startswith("@"):
+                uname = "@" + uname
+            try:
+                chat = await ctx.bot.get_chat(uname)
+                if chat.type != Chat.CHANNEL:
+                    failed.append(f"{uname} — channel nahi hai")
+                    continue
+                member = await ctx.bot.get_chat_member(chat.id, ctx.bot.id)
+                if member.status != "administrator":
+                    failed.append(f"{uname} — bot admin nahi hai")
+                    continue
+                if safe_db_call(channels_col.find_one, {"channel_id": chat.id}):
+                    already.append(uname)
+                    continue
+                safe_db_call(channels_col.insert_one, {
+                    "channel_id": chat.id,
+                    "title": chat.title or str(chat.id),
+                    "username": chat.username or None
+                })
+                added.append(f"{uname} ({chat.title})")
+            except Exception as e:
+                failed.append(f"{uname} — {str(e)[:50]}")
+            await asyncio.sleep(0.3)
+
+        result = f"✅ *Done!*\n\n"
+        result += f"🆕 Added: {len(added)}\n"
+        result += f"ℹ️ Already tracked: {len(already)}\n"
+        result += f"❌ Failed: {len(failed)}\n"
+
+        if failed:
+            result += "\n*Failed list:*\n" + "\n".join(failed[:20])
+            if len(failed) > 20:
+                result += f"\n...aur {len(failed) - 20} more"
+
+        await status_msg.edit_text(result, parse_mode="Markdown")
+
+    except Exception as e:
+        logger.error(f"bulk_add_channels error: {e}")
+        await update.message.reply_text(f"❌ Error: {e}")
+
+async def detect_forwarded_channel(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """Auto-detect old channel when owner forwards a post from it into bot's DM."""
+    if not is_owner(update):
+        return
+    try:
+        msg = update.message
+        if not msg or not msg.forward_from_chat:
+            return
+        chat = msg.forward_from_chat
+        if chat.type != Chat.CHANNEL:
+            return
+        try:
+            member = await ctx.bot.get_chat_member(chat.id, ctx.bot.id)
+        except Exception as e:
+            await update.message.reply_text(f"❌ Bot is channel mein nahi hai ya access nahi: {e}")
+            return
+        if member.status != "administrator":
+            await update.message.reply_text(f"❌ Bot '{chat.title}' mein admin nahi hai.")
+            return
+        if safe_db_call(channels_col.find_one, {"channel_id": chat.id}):
+            await update.message.reply_text(f"ℹ️ Already tracked: {chat.title}")
+            return
+        safe_db_call(channels_col.insert_one, {
+            "channel_id": chat.id,
+            "title": chat.title or str(chat.id),
+            "username": chat.username or None
+        })
+        await update.message.reply_text(f"✅ Auto-added: {chat.title} ({chat.id})")
+    except Exception as e:
+        logger.error(f"detect_forwarded_channel error: {e}")
 
 async def target(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not is_owner(update):
@@ -422,10 +578,19 @@ async def check_perms(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 )
             except Exception as e:
                 lines.append(f"• {ch_title}\n  ❌ Error: {str(e)[:80]}")
-        await update.message.reply_text(
-            "🔍 *Permission Check:*\n\n" + "\n\n".join(lines),
-            parse_mode="Markdown"
-        )
+        header = "🔍 *Permission Check:*\n\n"
+        full = header + "\n\n".join(lines)
+        if len(full) <= 4000:
+            await update.message.reply_text(full, parse_mode="Markdown")
+        else:
+            chunk = ""
+            for line in lines:
+                if len(chunk) + len(line) + 2 > 4000:
+                    await update.message.reply_text(chunk)
+                    chunk = ""
+                chunk += line + "\n\n"
+            if chunk:
+                await update.message.reply_text(chunk)
     except Exception as e:
         logger.error(f"check_perms error: {e}")
         await update.message.reply_text("❌ Error aaya.")
@@ -483,6 +648,10 @@ def main():
     app.add_handler(CommandHandler("delete", delete_specific))
     app.add_handler(CommandHandler("pin", pin_link))
     app.add_handler(CommandHandler("checkperms", check_perms))
+    app.add_handler(CommandHandler("addchannel", add_channel_manual))
+    app.add_handler(CommandHandler("bulkadd", bulk_add_channels))
+    # Forwarded channel post in bot's DM -> auto-detect old channel
+    app.add_handler(MessageHandler(filters.FORWARDED & filters.ChatType.PRIVATE, detect_forwarded_channel))
     app.add_handler(conv_handler)
     app.add_error_handler(error_handler)
 
